@@ -1,0 +1,196 @@
+From e8c8895c506e2cfe20ffbc78c37a822daf8c2cee Mon Sep 17 00:00:00 2001
+From: bt-cover-art <bt-cover-art@localhost>
+Date: Tue, 15 Dec 2026 17:17:34 +0000
+Subject: [PATCH] =?UTF-8?q?fix(musica):=20car=C3=A1tula=20del=20Bluetooth?=
+ =?UTF-8?q?=20desde=20ALBUM=5FART=5FURI=20(AVRCP=201.6)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+El Bluetooth de Android (11+) baja la carátula del celular por BIP y la
+deja como enlace content:// en METADATA_KEY_ALBUM_ART_URI, no como Bitmap.
+LiteDash solo leía Bitmaps, así que caía siempre a iTunes.
+
+- BluetoothArt: abre el enlace en un hilo, cachea por URI y avisa en el
+  principal; si no se puede leer, se recuerda y se pasa a iTunes.
+- withCover: primero la carátula del Bluetooth; iTunes solo de respaldo.
+- No depende de SourceKind.BLUETOOTH: bluetoothService es lazy y queda en
+  null si LiteDash abrió antes de que el Bluetooth activara su
+  BluetoothMediaBrowserService (modo receptor). Con eso tampoco se buscaba
+  en iTunes.
+
+Probado: Lenovo TB-X606F, LineageOS 21 (Android 14) en modo receptor,
+Pixel 10a con AVRCP 1.6; sale la carátula con el Wi-Fi apagado.
+---
+ CHANGELOG.en.md                               |  7 ++
+ CHANGELOG.md                                  |  7 ++
+ .../litedash/feature/music/BluetoothArt.kt    | 77 +++++++++++++++++++
+ .../litedash/feature/music/MusicRepository.kt | 25 +++++-
+ 4 files changed, 113 insertions(+), 3 deletions(-)
+ create mode 100644 feature/music/src/main/java/com/irvingguerra/litedash/feature/music/BluetoothArt.kt
+
+diff --git a/CHANGELOG.en.md b/CHANGELOG.en.md
+index f55cd384..e7409f4e 100644
+--- a/CHANGELOG.en.md
++++ b/CHANGELOG.en.md
+@@ -3,6 +3,13 @@
+ What people using LiteDash notice, in English. The full history (in Spanish) is in [CHANGELOG.md](CHANGELOG.md).
+ Format [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions [SemVer](https://semver.org/).
+ 
++## [Unreleased]
++
++### Fixed
++- **Bluetooth music (screen as receiver):** the cover art the phone sends (AVRCP 1.6) now shows, even without internet.
++  Before, it was only looked up on iTunes, and that lookup was skipped if LiteDash opened before Bluetooth was in
++  receiver mode.
++
+ ## [1.13.3] - 2026-12-14
+ 
+ ### Changed
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 7f43acb8..d1d3238a 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,13 @@ Todos los cambios que nota quien usa LiteDash. Formato
+ [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/), versiones
+ [SemVer](https://semver.org/lang/es/).
+ 
++## [Sin publicar]
++
++### Arreglado
++- **Música por Bluetooth (pantalla como receptor):** ahora sale la carátula que manda el celular (AVRCP 1.6), también sin
++  internet. Antes solo se buscaba en iTunes, y la búsqueda se saltaba si LiteDash abría antes de que el Bluetooth
++  estuviera en modo receptor.
++
+ ## [1.13.3] - 2026-12-14
+ 
+ ### Cambiado
+diff --git a/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/BluetoothArt.kt b/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/BluetoothArt.kt
+new file mode 100644
+index 00000000..fec7d107
+--- /dev/null
++++ b/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/BluetoothArt.kt
+@@ -0,0 +1,77 @@
++package com.irvingguerra.litedash.feature.music
++
++import android.content.Context
++import android.graphics.Bitmap
++import android.graphics.BitmapFactory
++import android.media.MediaMetadata
++import android.net.Uri
++import android.os.Handler
++import android.os.Looper
++import android.util.LruCache
++import java.util.Collections
++import java.util.LinkedHashSet
++import java.util.concurrent.ConcurrentHashMap
++import java.util.concurrent.Executors
++
++/**
++ * Carátula que manda el celular por Bluetooth (AVRCP 1.6, cover art por BIP).
++ *
++ * El Bluetooth de Android (11 en adelante) la baja del celular y la deja en su propio proveedor
++ * (`content://com.android.bluetooth.avrcpcontroller.AvrcpCoverArtProvider?...`). En los metadatos
++ * de la sesión no viene como Bitmap sino como enlace: METADATA_KEY_ALBUM_ART_URI (y ART_URI /
++ * DISPLAY_ICON_URI). Aquí se abre ese enlace en un hilo y se avisa en el principal.
++ *
++ * - [uriOf] el enlace de la carátula en los metadatos, o null.
++ * - [cached] vistazo O(1) en memoria, seguro en el hilo principal.
++ * - [fetch] lee el enlace en un hilo y avisa con el Bitmap (null si no se pudo).
++ * - [failed] el enlace ya se intentó y no se pudo leer (para pasar a iTunes).
++ *
++ * El enlace cambia con cada imagen (lleva su uuid), así que sirve de llave.
++ */
++internal object BluetoothArt {
++    private const val TAG = "bt-cover-art"
++
++    private val io by lazy {
++        Executors.newSingleThreadExecutor { r -> Thread(r, TAG).apply { isDaemon = true } }
++    }
++    private val main = Handler(Looper.getMainLooper())
++
++    private val memory = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
++        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
++    }
++
++    private val bad = LinkedHashSet<String>()
++    private val inFlight = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
++
++    /** El enlace `content://` de la carátula en [m], o null si no trae. */
++    fun uriOf(m: MediaMetadata?): String? = listOf(
++        MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
++        MediaMetadata.METADATA_KEY_ART_URI,
++        MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI,
++    ).firstNotNullOfOrNull { k -> m?.getString(k)?.takeIf { it.startsWith("content://") } }
++
++    fun cached(uri: String): Bitmap? = memory.get(uri)
++
++    fun failed(uri: String): Boolean = synchronized(bad) { uri in bad }
++
++    fun fetch(context: Context, uri: String, onReady: (Bitmap?) -> Unit) {
++        memory.get(uri)?.let { onReady(it); return }
++        if (failed(uri) || !inFlight.add(uri)) return
++        val app = context.applicationContext
++        io.execute {
++            val bmp = runCatching {
++                app.contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it) }
++            }.getOrNull()
++            inFlight.remove(uri)
++            main.post {
++                if (bmp != null) memory.put(uri, bmp) else rememberBad(uri)
++                onReady(bmp)
++            }
++        }
++    }
++
++    private fun rememberBad(uri: String) = synchronized(bad) {
++        bad.add(uri)
++        while (bad.size > 256) bad.remove(bad.first())
++    }
++}
+diff --git a/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/MusicRepository.kt b/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/MusicRepository.kt
+index dc04e783..e5effe87 100644
+--- a/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/MusicRepository.kt
++++ b/feature/music/src/main/java/com/irvingguerra/litedash/feature/music/MusicRepository.kt
+@@ -908,7 +908,7 @@ class MusicRepository(internal val context: Context) {
+                 buffering = state?.state == PlaybackState.STATE_BUFFERING || state?.state == PlaybackState.STATE_CONNECTING,
+                 error = state?.takeIf { it.state == PlaybackState.STATE_ERROR }?.errorMessage?.toString(),
+                 blind = assumed != null,
+-            ))
++            ), BluetoothArt.uriOf(m))
+         }
+ 
+         /**
+@@ -982,8 +982,27 @@ class MusicRepository(internal val context: Context) {
+          * siendo la misma canción). Fuera de Bluetooth no se busca: su carátula ya llega sola. La
+          * misma canción no se vuelve a preguntar en cada lectura (AVRCP manda el avance cada segundo).
+          */
+-        private fun withCover(s: Song): Song {
+-            if (s.artwork != null || s.source != SourceKind.BLUETOOTH) return s
++        private fun withCover(s: Song, artUri: String? = null): Song {
++            if (s.artwork != null) return s
++            // Primero la carátula que mandó el celular por Bluetooth (AVRCP 1.6): el Bluetooth de Android la
++            // deja como enlace (ALBUM_ART_URI), no como Bitmap. Solo si no se pudo leer se busca en iTunes.
++            // No depende de [SourceKind.BLUETOOTH]: [bluetoothService] se busca una sola vez y, si LiteDash abrió
++            // antes de que el Bluetooth activara su BluetoothMediaBrowserService (modo receptor), queda en null.
++            if (artUri != null) {
++                BluetoothArt.cached(artUri)?.let { return s.copy(artwork = it) }
++                if (!BluetoothArt.failed(artUri)) {
++                    BluetoothArt.fetch(context, artUri) { bmp ->
++                        val cur = song
++                        if (bmp == null) {
++                            read()
++                        } else if (cur != null && cur.artwork == null && cur.title == s.title && cur.artist == s.artist) {
++                            song = cur.copy(artwork = bmp)
++                        }
++                    }
++                    return s
++                }
++            }
++            if (s.source != SourceKind.BLUETOOTH) return s
+             val title = s.title
+             val artist = s.artist
+             if (title.isBlank() || artist.isBlank()) return s
+-- 
+2.43.0
+
